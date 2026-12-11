@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import logo from "./assets/B-Nails-logo.jpg";
+import logo from "./assets/b-nails-logo.jpg";
 import { servicios, testimonios, horariosDisponibles, cardsDestacadas } from "./data/mockData";
 import image1 from "./gallery-images/image1.jpeg";
 import image2 from "./gallery-images/image2.jpeg";
