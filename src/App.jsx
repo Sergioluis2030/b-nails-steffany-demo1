@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import logo from "./assets/b-nails-logo.jpg";
 import { servicios, testimonios, horariosDisponibles, cardsDestacadas } from "./data/mockData";
+import CalendarioFecha from "./components/CalendarioFecha";
 import image1 from "./gallery-images/image1.jpeg";
 import image2 from "./gallery-images/image2.jpeg";
 import image3 from "./gallery-images/image3.jpeg";
@@ -10,6 +11,28 @@ import image6 from "./gallery-images/image6.jpeg";
 import qrYape from "./gallery-images/QR-YAPE.jpg";
 
 const API_BASE = import.meta.env.VITE_API_BASE;
+
+const getLocalToday = () => {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+};
+
+const getWsUrl = () => {
+  if (!API_BASE) return null;
+  try {
+    const url = new URL(API_BASE, window.location.origin);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.pathname = "/ws";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return null;
+  }
+};
 
 const comprimirImagen = (file, maxDim = 1280, quality = 0.8) =>
   new Promise((resolve, reject) => {
@@ -295,38 +318,146 @@ function Galeria() {
 }
 
 function Citas({ selectedService }) {
-  const hoy = new Date().toISOString().slice(0, 10);
+  const hoy = getLocalToday();
   const [form, setForm] = useState({ nombre: "", telefono: "", email: "", servicio: "", fecha: hoy, hora: "", notas: "" });
   const [toast, setToast] = useState("");
   const [ocupadas, setOcupadas] = useState([]);
+  const [horasBloqueadas, setHorasBloqueadas] = useState([]);
+  const [diaBloqueado, setDiaBloqueado] = useState(false);
+  const [motivoBloqueo, setMotivoBloqueo] = useState("");
+  const [mesVisible, setMesVisible] = useState(hoy.slice(0, 7));
+  const [bloqueosMes, setBloqueosMes] = useState([]);
+  const [bloqueosTick, setBloqueosTick] = useState(0);
+  const [horariosTick, setHorariosTick] = useState(0);
   const [pagoVisible, setPagoVisible] = useState(false);
   const [comprobante, setComprobante] = useState(null);
   const [comprobanteUrl, setComprobanteUrl] = useState("");
   const [horaManual, setHoraManualState] = useState("");
+
+  const fechaActualRef = useRef(form.fecha);
+  fechaActualRef.current = form.fecha;
+  const horaActualRef = useRef(form.hora);
+  horaActualRef.current = form.hora;
+  const toastTimerRef = useRef(null);
+
+  const mostrarToast = (mensaje) => {
+    setToast(mensaje);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(""), 3500);
+  };
 
   useEffect(() => {
     if (selectedService) setForm(f => ({ ...f, servicio: String(selectedService) }));
   }, [selectedService]);
 
   useEffect(() => {
+    const wsUrl = getWsUrl();
+    if (!wsUrl) return;
+
+    let ws = null;
+    let reconnectTimer = null;
+    let cerradoPorUsuario = false;
+
+    const conectar = () => {
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        return;
+      }
+
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload?.type === "bloqueo_actualizado") {
+            setBloqueosTick((t) => t + 1);
+            if (!payload.fecha || String(payload.fecha).slice(0, 10) === fechaActualRef.current) {
+              setHorariosTick((t) => t + 1);
+            }
+          }
+        } catch { /* ignorar mensajes no JSON */ }
+      };
+
+      ws.onclose = () => {
+        if (!cerradoPorUsuario) {
+          reconnectTimer = setTimeout(conectar, 4000);
+        }
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+    };
+
+    conectar();
+
+    return () => {
+      cerradoPorUsuario = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let activo = true;
+    if (!API_BASE || !mesVisible) return () => { activo = false; };
+    (async () => {
+      try {
+        const resp = await fetch(`${API_BASE}/bloqueos?mes=${encodeURIComponent(mesVisible)}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (activo && Array.isArray(data)) setBloqueosMes(data);
+      } catch { /* backend aún no disponible */ }
+    })();
+    return () => { activo = false; };
+  }, [mesVisible, bloqueosTick]);
+
+  useEffect(() => {
     let activo = true;
     setOcupadas([]);
-    if (!form.fecha) return () => { activo = false; };
+    setHorasBloqueadas([]);
+    setDiaBloqueado(false);
+    setMotivoBloqueo("");
+    if (!API_BASE || !form.fecha) return () => { activo = false; };
     (async () => {
       try {
         const resp = await fetch(`${API_BASE}/reservas/horarios/${form.fecha}`);
         if (!resp.ok) return;
         const data = await resp.json();
-        const lista = data?.ocupados;
-        if (activo && Array.isArray(lista)) setOcupadas(lista);
+        if (!activo) return;
+        const listaOcupados = Array.isArray(data?.ocupados) ? data.ocupados : [];
+        const listaBloqueadas = Array.isArray(data?.horasBloqueadas) ? data.horasBloqueadas : [];
+        const estaBloqueado = Boolean(data?.bloqueado);
+        setOcupadas(listaOcupados);
+        setHorasBloqueadas(listaBloqueadas);
+        setDiaBloqueado(estaBloqueado);
+        setMotivoBloqueo(data?.motivo || "");
+
+        const horaActual = horaActualRef.current;
+        const noDisponibles = new Set([...listaOcupados, ...listaBloqueadas]);
+        if (estaBloqueado || (horaActual && noDisponibles.has(horaActual))) {
+          setForm((prev) => (prev.fecha === form.fecha ? { ...prev, hora: "" } : prev));
+          setHoraManualState("");
+          setPagoVisible(false);
+          if (horaActual) {
+            mostrarToast("⚠️ La fecha o el horario seleccionado dejó de estar disponible.");
+          }
+        }
       } catch { /* backend aún no disponible */ }
     })();
     return () => { activo = false; };
-  }, [form.fecha]);
+  }, [form.fecha, horariosTick]);
 
   const set = (k) => (e) => {
     const v = e.target.value;
     setForm(f => ({ ...f, [k]: v }));
+  };
+
+  const onFechaChange = (nuevaFecha) => {
+    setForm(f => ({ ...f, fecha: nuevaFecha, hora: "" }));
+    setHoraManualState("");
+    setPagoVisible(false);
   };
 
   const setTelefono = (e) => {
@@ -334,7 +465,14 @@ function Citas({ selectedService }) {
     setForm(f => ({ ...f, telefono: v }));
   };
 
+  const horaNoDisponible = (h) =>
+    diaBloqueado || ocupadas.includes(h) || horasBloqueadas.includes(h);
+
+  const horaManualInvalida =
+    !diaBloqueado && horaManual.length === 5 && horaNoDisponible(horaManual);
+
   const setHoraManual = (e) => {
+    if (diaBloqueado) return;
     const digitos = e.target.value.replace(/\D/g, "").slice(0, 4);
     let horaOk = "";
     for (let i = 0; i < digitos.length; i++) {
@@ -348,18 +486,23 @@ function Citas({ selectedService }) {
     }
     const texto = horaOk.length > 2 ? `${horaOk.slice(0, 2)}:${horaOk.slice(2)}` : horaOk;
     setHoraManualState(texto);
-    setForm(f => ({ ...f, hora: texto.length === 5 ? texto : "" }));
+    const disponible = texto.length === 5 && !horaNoDisponible(texto);
+    setForm(f => ({ ...f, hora: disponible ? texto : "" }));
   };
 
   const validarForm = () => {
+    if (diaBloqueado) {
+      mostrarToast(
+        `⚠️ Esta fecha no está disponible${motivoBloqueo ? `: ${motivoBloqueo}` : ""}`
+      );
+      return false;
+    }
     if (!form.nombre || !form.telefono || !form.servicio || !form.fecha || !form.hora || !form.email) {
-      setToast("⚠️ Completa nombre, teléfono, correo, servicio, fecha y hora");
-      setTimeout(() => setToast(""), 3000);
+      mostrarToast("⚠️ Completa nombre, teléfono, correo, servicio, fecha y hora");
       return false;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) {
-      setToast("⚠️ Ingresa un correo válido");
-      setTimeout(() => setToast(""), 3000);
+      mostrarToast("⚠️ Ingresa un correo válido");
       return false;
     }
     return true;
@@ -373,10 +516,22 @@ function Citas({ selectedService }) {
       if (resp.ok) {
         const data = await resp.json();
         const ocup = Array.isArray(data?.ocupados) ? data.ocupados : [];
+        const bloqHoras = Array.isArray(data?.horasBloqueadas) ? data.horasBloqueadas : [];
+        const bloqDia = Boolean(data?.bloqueado);
         setOcupadas(ocup);
-        if (ocup.includes(form.hora)) {
-          setToast("⚠️ Ese horario ya está ocupado. Elige otro.");
-          setTimeout(() => setToast(""), 3000);
+        setHorasBloqueadas(bloqHoras);
+        setDiaBloqueado(bloqDia);
+        setMotivoBloqueo(data?.motivo || "");
+        if (bloqDia) {
+          setForm(f => ({ ...f, hora: "" }));
+          setHoraManualState("");
+          mostrarToast(`⚠️ Esta fecha no está disponible${data?.motivo ? `: ${data.motivo}` : ""}`);
+          return;
+        }
+        if (ocup.includes(form.hora) || bloqHoras.includes(form.hora)) {
+          setForm(f => ({ ...f, hora: "" }));
+          setHoraManualState("");
+          mostrarToast("⚠️ Ese horario ya no está disponible. Elige otro.");
           return;
         }
       }
@@ -388,8 +543,7 @@ function Citas({ selectedService }) {
     e.preventDefault();
     if (!validarForm()) return;
     if (!comprobante) {
-      setToast("⚠️ Adjunta la captura de tu pago Yape");
-      setTimeout(() => setToast(""), 3000);
+      mostrarToast("⚠️ Adjunta la captura de tu pago Yape");
       return;
     }
     const svc = servicios.find(s => String(s.id) === String(form.servicio));
@@ -409,7 +563,19 @@ function Citas({ selectedService }) {
         method: "POST",
         body: formData,
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => null);
+        if (resp.status === 409) {
+          setPagoVisible(false);
+          setForm(f => ({ ...f, hora: "" }));
+          setHoraManualState("");
+          setBloqueosTick(t => t + 1);
+          setHorariosTick(t => t + 1);
+          mostrarToast(`⚠️ ${errData?.error || "La fecha o el horario seleccionado no está disponible"}`);
+          return;
+        }
+        throw new Error(errData?.error || `HTTP ${resp.status}`);
+      }
       setOcupadas(o => [...o, form.hora]);
       setToast(`💅 ¡Listo ${form.nombre.split(" ")[0]}! Tu ${svc?.nombre ?? "servicio"} quedó reservado el ${form.fecha} a las ${form.hora}.`);
       setForm({ nombre: "", telefono: "", email: "", servicio: "", fecha: hoy, hora: "", notas: "" });
@@ -418,8 +584,7 @@ function Citas({ selectedService }) {
       setComprobanteUrl("");
       setPagoVisible(false);
     } catch (err) {
-      setToast("⚠️ No se pudo enviar la reserva. Inténtalo de nuevo.");
-      setTimeout(() => setToast(""), 3000);
+      mostrarToast(`⚠️ ${err?.message && !err.message.startsWith("HTTP ") ? err.message : "No se pudo enviar la reserva. Inténtalo de nuevo."}`);
     }
   };
 
@@ -500,29 +665,70 @@ function Citas({ selectedService }) {
               <div className="grid md:grid-cols-2 gap-4">
                 <div>
                   <label className="text-[12px] font-black text-cocoa-900 tracking-wide">Fecha *</label>
-                  <input type="date" min={hoy} value={form.fecha} onChange={set("fecha")} className="mt-1.5 w-full px-4 py-3 rounded-xl border border-cocoa-200 bg-white focus:ring-2 focus:ring-gold-300/40 focus:border-cocoa-400 outline-none text-[14px]" />
+                  <CalendarioFecha
+                    value={form.fecha}
+                    min={hoy}
+                    mesVisible={mesVisible}
+                    onMesChange={setMesVisible}
+                    onChange={onFechaChange}
+                    bloqueosMes={bloqueosMes}
+                  />
+                  {diaBloqueado && (
+                    <p className="mt-2 text-[12px] font-medium text-rose-600 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                      🚫 Día no disponible{motivoBloqueo ? `: ${motivoBloqueo}` : ". Elige otra fecha."}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="text-[12px] font-black text-cocoa-900 tracking-wide">Horario *</label>
                   <div className="mt-2 grid grid-cols-4 gap-2">
                     {horariosDisponibles.map(h => {
+                      const bloqueada = diaBloqueado || horasBloqueadas.includes(h);
                       const ocupada = ocupadas.includes(h);
+                      const deshabilitada = bloqueada || ocupada;
                       return (
-                        <button type="button" key={h} disabled={ocupada} onClick={() => { setForm(f => ({ ...f, hora: h })); setHoraManualState(""); }} className={`py-2.5 rounded-xl text-[12px] font-semibold border transition ${ocupada ? "bg-cream-100 text-cocoa-300 border-cocoa-100 line-through cursor-not-allowed" : form.hora === h ? "bg-gold-450 text-white border-gold-450 shadow" : "bg-white text-cocoa-600 border-cocoa-200 hover:border-cocoa-400"}`}>
+                        <button
+                          type="button"
+                          key={h}
+                          disabled={deshabilitada}
+                          title={bloqueada ? "Horario bloqueado" : ocupada ? "Horario ocupado" : "Disponible"}
+                          onClick={() => { setForm(f => ({ ...f, hora: h })); setHoraManualState(""); }}
+                          className={`py-2.5 rounded-xl text-[12px] font-semibold border transition ${
+                            bloqueada
+                              ? "bg-rose-50/70 text-rose-300 border-rose-100 line-through cursor-not-allowed"
+                              : ocupada
+                                ? "bg-cream-100 text-cocoa-300 border-cocoa-100 line-through cursor-not-allowed"
+                                : form.hora === h
+                                  ? "bg-gold-450 text-white border-gold-450 shadow"
+                                  : "bg-white text-cocoa-600 border-cocoa-200 hover:border-cocoa-400"
+                          }`}
+                        >
                           {h}
                         </button>
                       );
                     })}
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={5}
-                    placeholder="hh:mm"
-                    value={horaManual}
-                    onChange={setHoraManual}
-                    className="w-full min-w-0 py-2.5 rounded-xl text-[12px] font-semibold text-center border border-cocoa-200 bg-white text-cocoa-600 placeholder:text-cocoa-300 focus:ring-2 focus:ring-gold-300/40 focus:border-cocoa-400 outline-none transition"
-                  />
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={5}
+                      placeholder="hh:mm"
+                      disabled={diaBloqueado}
+                      value={horaManual}
+                      onChange={setHoraManual}
+                      className={`w-full min-w-0 py-2.5 rounded-xl text-[12px] font-semibold text-center border outline-none transition ${
+                        diaBloqueado
+                          ? "bg-cream-100 text-cocoa-300 border-cocoa-100 cursor-not-allowed"
+                          : horaManualInvalida
+                            ? "bg-rose-50 text-rose-700 border-rose-300"
+                            : "border-cocoa-200 bg-white text-cocoa-600 placeholder:text-cocoa-300 focus:ring-2 focus:ring-gold-300/40 focus:border-cocoa-400"
+                      }`}
+                    />
                   </div>
+                  {horaManualInvalida && (
+                    <p className="mt-1.5 text-[11.5px] font-medium text-rose-600">
+                      ⚠️ Ese horario está ocupado o bloqueado. Elige otro.
+                    </p>
+                  )}
                 </div>
               </div>
               <div>
@@ -558,7 +764,24 @@ function Citas({ selectedService }) {
                   </div>
                 </div>
               )}
-              <button type={comprobante ? "submit" : "button"} onClick={comprobante ? undefined : generar} className={`w-full py-4 rounded-xl font-semibold text-[15px] shadow-[0_6px_20px_rgba(180,138,76,0.35)] transition ${comprobante ? "bg-gold-450 hover:bg-gold-550 text-white" : "bg-cocoa-700 hover:bg-cocoa-800 text-white"}`}>{comprobante ? "Confirmar reserva 💅" : "Generar reserva"}</button>
+              <button
+                type={comprobante ? "submit" : "button"}
+                disabled={diaBloqueado}
+                onClick={comprobante ? undefined : generar}
+                className={`w-full py-4 rounded-xl font-semibold text-[15px] shadow-[0_6px_20px_rgba(180,138,76,0.35)] transition ${
+                  diaBloqueado
+                    ? "bg-cocoa-300 text-white cursor-not-allowed shadow-none"
+                    : comprobante
+                      ? "bg-gold-450 hover:bg-gold-550 text-white"
+                      : "bg-cocoa-700 hover:bg-cocoa-800 text-white"
+                }`}
+              >
+                {diaBloqueado
+                  ? "Fecha no disponible"
+                  : comprobante
+                    ? "Confirmar reserva 💅"
+                    : "Generar reserva"}
+              </button>
             </form>
           </Card>
         </div>
